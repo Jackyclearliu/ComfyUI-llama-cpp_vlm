@@ -16,7 +16,7 @@ class QwenTE_ModelLoader:
         model_list, mmproj_list = _model_lists()
         return {"required": {
             "模型系列": (list(SERIES_HANDLERS.keys()), {"default": "Qwen3.5-VL",
-                                                        "tooltip": "Qwen3.5-VL / Qwen3.8-VL，决定聊天模板与视觉处理方式"}),
+                                                        "tooltip": "Qwen3.5-VL / Qwen3.8-VL / Qwen4-VL，决定聊天模板与视觉处理方式"}),
             "主模型": (model_list, {"tooltip": "models/LLM 下的 GGUF 主模型（支持子目录）"}),
             "视觉投影mmproj": (mmproj_list, {"default": "None",
                                             "tooltip": "与主模型配套的 mmproj 视觉投影权重；处理图片/视频时必选"}),
@@ -37,7 +37,7 @@ class QwenTE_ModelLoader:
             "前N层专家上CPU": ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1,
                                        "tooltip": "仅前 N 层专家上 CPU；0 = 全部专家层"}),
             "Qwen3.8推理强度": (REASONING_EFFORTS, {"default": "high",
-                                                    "tooltip": "Qwen3.8 推理强度档位；当前 llama-cpp-python 尚无对应参数，预留透传"}),
+                                                    "tooltip": "Qwen3.8 / Qwen4 推理强度档位；Qwen4 使用 GGUF 内置模板透传"}),
         }}
 
     RETURN_TYPES = ("QWENLLAMA",)
@@ -45,10 +45,11 @@ class QwenTE_ModelLoader:
     FUNCTION = "loadmodel"
     CATEGORY = "QwenTE"
     DESCRIPTION = (
-        "加载 Qwen3.5/3.8 GGUF 主模型与 mmproj 视觉投影（基于 llama.cpp）。\n"
+        "加载 Qwen3.5/3.8/4 GGUF 主模型与 mmproj 视觉投影（基于 llama.cpp）。\n"
         "- 模型文件放在 ComfyUI/models/LLM 目录（支持子目录）。\n"
         "- 同参数重复执行命中缓存，不会重复加载。\n"
         "- 输出连接到 QwenTE_ImageInfer / QwenTE_MultiTurnChat 的「qwen模型」输入。\n"
+        "- Qwen4 需要 llama-cpp-python 0.4.10+，使用 mmap + lazy row loading 按需读取 n-gram 表。\n"
         "- 27B Q5_K_XL 参考：全层 GPU + 8192 上下文 + F16 KV 约占用 20GB 显存。"
     )
 

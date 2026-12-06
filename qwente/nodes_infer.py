@@ -1,13 +1,13 @@
+import json
 import re
+import time
 
 import numpy as np
 
-import comfy.model_management as mm
-
 from ..nodes import image2base64, scale_image
-from .common import QWEN_TE_STORAGE
+from .common import QWEN_TE_STORAGE, _vram_used_gib
 
-THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL)
+THINK_RE = re.compile(r"<think>.*?(?:</think>|$)|^.*?</think>", re.DOTALL)
 
 IMAGE_INPUTS = ["图片"] + [f"图片{i}" for i in range(2, 9)]
 
@@ -45,77 +45,106 @@ class QwenTE_ImageInfer:
             "optional": {name: ("IMAGE",) for name in IMAGE_INPUTS},
         }
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("文本",)
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("文本", "性能统计")
     FUNCTION = "process"
     CATEGORY = "QwenTE"
     DESCRIPTION = (
         "单次推理节点：文本扩写/翻译（文本模式）与图像反推/看图问答（图片模式）。\n"
         "- 图片模式支持最多 8 路图片输入（每路可以是多帧 batch），超过「最多帧数」时均匀抽帧。\n"
-        "- 输出为纯文本，可接 showAnything/文本类下游节点。\n"
+        "- 文本输出可接 showAnything/文本类下游节点；性能统计包含 token、耗时和整卡显存。\n"
+        "- 端到端速度包含图像编码和 prefill，不等同于纯 decode 速度。\n"
         "- 与其他生图工作流串联时建议开启「生成后自动卸载模型」。"
     )
 
     def process(self, qwen模型, 输入模式, 提示词, 系统提示词, 最多帧数, 最大边长, 最大生成token,
                 温度, top_p, top_k, 重复惩罚, 频率惩罚, 存在惩罚, seed, 输出think块,
                 生成后自动卸载模型, **kwargs):
-        QWEN_TE_STORAGE.ensure_loaded(qwen模型)
+        was_loaded = QWEN_TE_STORAGE.llm is not None and QWEN_TE_STORAGE.current_config == qwen模型
+        vram_before = _vram_used_gib()
+        load_started = time.perf_counter()
+        try:
+            QWEN_TE_STORAGE.ensure_loaded(qwen模型)
+            load_seconds = time.perf_counter() - load_started
+            vram_loaded = _vram_used_gib()
 
-        frames = []
-        if 输入模式 == "图片":
-            for name in IMAGE_INPUTS:
-                img = kwargs.get(name)
-                if img is None:
-                    continue
-                if img.ndim == 3:
-                    frames.append(img)
-                elif img.ndim == 4:
-                    frames.extend(img[i] for i in range(img.shape[0]))
-            if not frames:
-                raise ValueError("输入模式为「图片」但未连接任何图片输入")
-            if len(frames) > 最多帧数:
-                indices = np.linspace(0, len(frames) - 1, 最多帧数, dtype=int)
-                frames = [frames[i] for i in indices]
-            if QWEN_TE_STORAGE.chat_handler is None:
-                raise ValueError("当前模型未加载 mmproj 视觉模块，无法处理图片输入")
+            frames = []
+            if 输入模式 == "图片":
+                for name in IMAGE_INPUTS:
+                    img = kwargs.get(name)
+                    if img is None:
+                        continue
+                    if img.ndim == 3:
+                        frames.append(img)
+                    elif img.ndim == 4:
+                        frames.extend(img[i] for i in range(img.shape[0]))
+                if not frames:
+                    raise ValueError("输入模式为「图片」但未连接任何图片输入")
+                if len(frames) > 最多帧数:
+                    indices = np.linspace(0, len(frames) - 1, 最多帧数, dtype=int)
+                    frames = [frames[i] for i in indices]
+                if QWEN_TE_STORAGE.chat_handler is None:
+                    raise ValueError("当前模型未加载 mmproj 视觉模块，无法处理图片输入")
 
-        user_content = []
-        if 提示词.strip():
-            user_content.append({"type": "text", "text": 提示词})
-        for frame in frames:
-            data = image2base64(scale_image(frame, 最大边长))
-            user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}})
+            user_content = []
+            if 提示词.strip():
+                user_content.append({"type": "text", "text": 提示词})
+            for frame in frames:
+                data = image2base64(scale_image(frame, 最大边长))
+                user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}})
 
-        if not user_content:
-            raise ValueError("提示词为空且没有图片输入，没有可推理的内容")
+            if not user_content:
+                raise ValueError("提示词为空且没有图片输入，没有可推理的内容")
 
-        messages = []
-        if 系统提示词.strip():
-            messages.append({"role": "system", "content": 系统提示词})
-        messages.append({"role": "user", "content": user_content if frames else 提示词})
+            messages = []
+            if 系统提示词.strip():
+                messages.append({"role": "system", "content": 系统提示词})
+            messages.append({"role": "user", "content": user_content if frames else 提示词})
 
-        output = QWEN_TE_STORAGE.llm.create_chat_completion(
-            messages=messages,
-            max_tokens=最大生成token if 最大生成token > 0 else -1,
-            temperature=温度,
-            top_p=top_p,
-            top_k=top_k,
-            repeat_penalty=重复惩罚,
-            frequency_penalty=频率惩罚,
-            present_penalty=存在惩罚,
-            seed=seed,
-        )
-        text = output["choices"][0]["message"]["content"] or ""
-        text = text.removeprefix(": ").lstrip()
-        if not 输出think块:
-            text = THINK_RE.sub("", text).strip()
+            request_started = time.perf_counter()
+            output = QWEN_TE_STORAGE.llm.create_chat_completion(
+                messages=messages,
+                max_tokens=最大生成token if 最大生成token > 0 else -1,
+                temperature=温度,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=重复惩罚,
+                frequency_penalty=频率惩罚,
+                present_penalty=存在惩罚,
+                seed=seed,
+            )
+            request_seconds = time.perf_counter() - request_started
+            vram_generated = _vram_used_gib()
 
-        if 生成后自动卸载模型:
-            QWEN_TE_STORAGE.clean()
-        else:
-            QWEN_TE_STORAGE.reset_context()
+            text = output["choices"][0]["message"]["content"] or ""
+            text = text.removeprefix(": ").lstrip()
+            if not 输出think块:
+                text = THINK_RE.sub("", text).strip()
+        finally:
+            if 生成后自动卸载模型:
+                QWEN_TE_STORAGE.clean()
+            else:
+                QWEN_TE_STORAGE.reset_context()
 
-        return (text,)
+        usage = output.get("usage") or {}
+        completion_tokens = usage.get("completion_tokens", 0) or 0
+        stats = {
+            "推理触发新加载": not was_loaded,
+            "自动卸载模型": 生成后自动卸载模型,
+            "最近模型加载秒": round(QWEN_TE_STORAGE.last_load_seconds if was_loaded else load_seconds, 3),
+            "请求秒": round(request_seconds, 3),
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "output_tokens": completion_tokens,
+            "端到端output_token每秒_含图像编码和prefill": round(completion_tokens / request_seconds, 3) if request_seconds > 0 else None,
+            "整卡显存GiB": {
+                "加载前": QWEN_TE_STORAGE.last_load_vram_before if was_loaded and QWEN_TE_STORAGE.last_load_vram_before is not None else vram_before,
+                "加载后": vram_loaded,
+                "生成后": vram_generated,
+                "清理后": _vram_used_gib(),
+            },
+            "统计说明": "清理后仅指本推理节点结束；QwenTE_ClearCache 的最终释放在该清理节点执行后",
+        }
+        return text, json.dumps(stats, ensure_ascii=False, indent=2)
 
 
 NODE_CLASS_MAPPINGS = {

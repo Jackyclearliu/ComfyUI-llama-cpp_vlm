@@ -12,7 +12,7 @@ import folder_paths
 from ..nodes import image2base64, parse_json
 from .common import QWEN_TE_STORAGE
 
-THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL)
+THINK_RE = re.compile(r"<think>.*?(?:</think>|$)|^.*?</think>", re.DOTALL)
 
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
 
